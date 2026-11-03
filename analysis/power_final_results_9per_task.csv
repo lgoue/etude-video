@@ -1,0 +1,5 @@
+"N_per_study","N_total","scenario","d","b","score_level","score_level:dimension","score_model","score_level:model","score_agent_gender","score_transcript_gender","score_agent_gender:transcript_gender","score_task","pairs_same_transcript","followed_level","followed_model","followed_agent_gender","followed_transcript_gender","followed_agent_gender:transcript_gender","followed_task","transcripts_paired","ratings_per_video","n_ok"
+108,216,"none",0,0,0.053,0.073,0.027,0.06,0.04,0.02,0.073,0.047,0.013,0.08,0.073,0.053,0.053,0.027,0.067,434,2.2,150
+108,216,"small",0.2,0.2,0.947,0.333,0.953,0.207,1,0.9,0.253,0.673,0.973,0.98,0.54,0.807,0.52,0.167,0.867,434,2.2,150
+108,216,"medium",0.35,0.4,1,0.84,1,0.58,1,1,0.833,0.967,1,1,0.993,1,1,0.567,1,434,2.2,150
+108,216,"medium+",0.5,0.6,1,1,1,0.933,1,1,0.987,1,1,1,1,1,1,0.84,1,434,2.2,150
