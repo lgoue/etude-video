@@ -25,7 +25,8 @@ args <- commandArgs(TRUE)
 if (!length(args)) stop("Usage: Rscript analysis/power_final.R video_list.csv [N per study] [n_sim]")
 N_GRID <- if (length(args) >= 2) as.integer(strsplit(args[2], ",")[[1]]) else c(54, 108)
 N_SIM  <- if (length(args) >= 3) as.integer(args[3]) else 200
-OUT    <- file.path("analysis", "power_final_results.csv")
+VPT    <- as.integer(Sys.getenv("VPT", "18"))   # videos per task and participant (18 QA + 18 Nav by default)
+OUT    <- file.path("analysis", if (VPT == 18) "power_final_results.csv" else paste0("power_final_results_", VPT, "per_task.csv"))
 set.seed(2027)
 
 vl <- read.csv(text = sub("^﻿", "", readLines(args[1], encoding = "UTF-8", warn = FALSE)), check.names = FALSE, stringsAsFactors = FALSE, colClasses = "character")
@@ -38,7 +39,7 @@ FEATS <- c("level", "model", "model_level", "agent_gender", "transcript_gender",
 cat("Video pool:", nrow(pool), "videos (QA", sum(pool$task == "QA"), "| Nav", sum(pool$task == "Nav"), ")\n")
 
 # Greedy balanced assignment, as pick() in server.js: per participant, balance the features, then prefer the least-seen videos
-assign <- function(n, idx, k = 18) {
+assign <- function(n, idx, k = VPT) {
   seen <- integer(length(idx)); sub <- pool[idx, ]
   lapply(seq_len(n), function(p) {
     cnt <- numeric(0); avail <- rep(TRUE, length(idx)); out <- integer(0)
@@ -63,7 +64,7 @@ sim_one <- function(n, d, b) {
   # Each study: n participants, 18 QA + 18 Nav videos each
   rows <- do.call(rbind, lapply(c("S1", "S2"), function(st) {
     a <- mapply(c, assign(n, QA), assign(n, NAV), SIMPLIFY = FALSE)
-    data.frame(study = st, participant = paste0(st, "_", rep(seq_len(n), each = 36)), video = unlist(a))
+    data.frame(study = st, participant = paste0(st, "_", rep(seq_len(n), each = 2 * VPT)), video = unlist(a))
   }))
   v <- pool[rows$video, ]; rows <- cbind(rows, v[, c("level", "dimension", "model", "agent_gender", "transcript_gender", "task", "transcript_no")])
   # Ability ratings: QA videos in S1, Nav videos in S2
