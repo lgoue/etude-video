@@ -63,7 +63,11 @@ alter table sessions add column if not exists comp2_attempts int default 0;
 alter table sessions add column if not exists comp2_ok bool default false;
 alter table experiments add column if not exists qa jsonb default '{}';
 alter table experiments add column if not exists end_message text default '';
-alter table questions add column if not exists optional bool;`;
+alter table questions add column if not exists optional bool;
+create index if not exists assignments_session_i on assignments(session_id);
+create index if not exists assignments_video_i on assignments(video_id);
+create index if not exists responses_video_i on responses(video_id);
+create index if not exists sessions_experiment_i on sessions(experiment_id, created_at);`;
 
 const DEF_INSTR = "You will watch several short videos of a conversational agent. Please watch each video in full with the sound on, then answer the questions that follow.\nThere are no right or wrong answers: we are interested in your personal impression.";
 const DEF_COMP = [{ q: "What should you do after each video?", options: ["Answer the questions", "Skip straight to the next video", "Close the page"], correct: 0 }];
@@ -343,12 +347,19 @@ app.post(A + '/experiments/:id/verify', async (req, res) => {
   res.json({ items: it });
 });
 app.get(A + '/experiments/:id/participants', async (req, res) => res.json(await q(`select s.id,s.rejected,s.abandoned,s.completed,s.created_at,s.last_seen,s.prolific_pid,s.audio_ok,s.comp_attempts,
-  (select count(*) from sessions s2 where s2.experiment_id=s.experiment_id and s2.created_at<=s.created_at)::int num,
+  (row_number() over (order by s.created_at))::int num,
   (select count(*) from assignments a where a.session_id=s.id)::int n_assigned,
   (select count(*) from responses r where r.session_id=s.id)::int n_answered,
   (select count(*) from responses r where r.session_id=s.id and r.attention_passed is false)::int att_failed,
   (select count(*) from responses r where r.session_id=s.id and r.attention_passed is not null)::int att_total
   from sessions s where s.experiment_id=$1 order by s.created_at desc`, [req.params.id])));
+// Suppression définitive d'une participation (ses vidéos attribuées et ses réponses partent avec, par cascade)
+app.delete(A + '/sessions/:id', async (req, res) => res.json({ n: (await q('delete from sessions where id=$1 returning id', [req.params.id])).length }));
+// Purge des participations non terminées sans activité depuis au moins `hours` heures (2 h minimum, pour ne pas couper quelqu'un en cours)
+app.post(A + '/experiments/:id/purge', async (req, res) => {
+  const h = Math.max(2, Number(req.body.hours) || 24);
+  res.json({ n: (await q("delete from sessions where experiment_id=$1 and not completed and coalesce(last_seen, created_at) < now() - make_interval(hours => $2) returning id", [req.params.id, h])).length, hours: h });
+});
 app.put(A + '/sessions/:id', async (req, res) => { await q('update sessions set rejected=$1 where id=$2', [!!req.body.rejected, req.params.id]); res.json({ ok: true }); });
 app.post(A + '/experiments/:id/reject-failed', async (req, res) => res.json({ n: (await q('update sessions set rejected=true where experiment_id=$1 and not rejected and exists(select 1 from responses r where r.session_id=sessions.id and r.attention_passed is false) returning id', [req.params.id])).length }));
 app.post(A + '/experiments/:id/blocks', async (req, res) => res.json((await q('insert into blocks(experiment_id,title) values($1,$2) returning *', [req.params.id, String(req.body.title || '').trim() || 'Questionnaire']))[0]));
@@ -470,7 +481,7 @@ app.put(A + '/videos/:id', async (req, res) => {
 });
 app.get(A + '/experiments/:id/export.csv', async (req, res) => {
   const id = req.params.id, qs = await q(`select q.id,(case when b.title is null then q.text else b.title || ' | ' || q.text end) as text from questions q left join blocks b on b.id=q.block_id where q.experiment_id=$1 order by q.pos`, [id]);
-  const rows = await q('select r.*,(select count(*) from sessions s2 where s2.experiment_id=s.experiment_id and s2.created_at<=s.created_at)::int participant,v.name as video_name,v.yt,v.part,v.ability,v.gender,v.task,v.transcript,v.transcript_no,v.model,v.question_no,v.dimension,v.attention,s.audio_ok,s.comp_attempts,s.part_order,s.comp2_attempts,s.completed,s.rejected,s.abandoned,s.consent,s.prolific_pid,s.prolific_study,s.prolific_session,s.demo,s.blocks,a.pos from responses r join videos v on v.id=r.video_id join sessions s on s.id=r.session_id join assignments a on a.session_id=r.session_id and a.video_id=r.video_id where v.experiment_id=$1 order by participant,a.pos', [id]);
+  const rows = await q('select r.*,sn.num::int participant,v.name as video_name,v.yt,v.part,v.ability,v.gender,v.task,v.transcript,v.transcript_no,v.model,v.question_no,v.dimension,v.attention,s.audio_ok,s.comp_attempts,s.part_order,s.comp2_attempts,s.completed,s.rejected,s.abandoned,s.consent,s.prolific_pid,s.prolific_study,s.prolific_session,s.demo,s.blocks,a.pos from responses r join videos v on v.id=r.video_id join sessions s on s.id=r.session_id join (select id, row_number() over (order by created_at) num from sessions where experiment_id=$1) sn on sn.id=s.id join assignments a on a.session_id=r.session_id and a.video_id=r.video_id where v.experiment_id=$1 order by participant,a.pos', [id]);
   const cols = ['participant', 'prolific_pid', 'session_id', 'pos', 'part', 'video_name', 'yt', 'ability', 'gender', 'task', 'transcript', 'transcript_no', 'model', 'question_no', 'qa_question', 'qa_answer_a', 'qa_answer_b', 'dimension', 'attention', 'attention_passed', 'ended', 'question_order', 'audio_ok', 'comp_attempts', 'part_order', 'comp2_attempts', 'completed', 'rejected', 'abandoned', 'consent', 'prolific_study', 'prolific_session'];
   const [ex] = await q('select qa from experiments where id=$1', [id]);
   rows.forEach(r => { const x = qaOf(ex || {}, r); r.qa_question = x?.question; r.qa_answer_a = x?.a; r.qa_answer_b = x?.b; r.question_order = (r.answers._order || []).join('|'); r.ba = Object.assign({}, ...Object.values(r.blocks || {}).map(b => b.answers || {})); });
