@@ -67,7 +67,12 @@ alter table questions add column if not exists optional bool;
 create index if not exists assignments_session_i on assignments(session_id);
 create index if not exists assignments_video_i on assignments(video_id);
 create index if not exists responses_video_i on responses(video_id);
-create index if not exists sessions_experiment_i on sessions(experiment_id, created_at);`;
+create index if not exists sessions_experiment_i on sessions(experiment_id, created_at);
+create table if not exists plan_rows(id serial primary key,experiment_id int references experiments(id) on delete cascade,slot text,slot_pos int,pos int,video_id int references videos(id) on delete cascade,rated text default '');
+create index if not exists plan_rows_exp_i on plan_rows(experiment_id, slot_pos, pos);
+alter table sessions add column if not exists plan_slot text;
+alter table assignments add column if not exists rated text default '';
+alter table questions add column if not exists rated text default '';`;
 
 const DEF_INSTR = "You will watch several short videos of a conversational agent. Please watch each video in full with the sound on, then answer the questions that follow.\nThere are no right or wrong answers: we are interested in your personal impression.";
 const DEF_COMP = [{ q: "What should you do after each video?", options: ["Answer the questions", "Skip straight to the next video", "Close the page"], correct: 0 }];
@@ -158,6 +163,27 @@ async function pick(e, part = 1, usedQ = new Set()) {
   return out;
 }
 
+// ---- Plan d'attribution (CSV) : chaque participant reçoit les vidéos d'un « créneau » du plan (P1, P2…), dans l'ordre du plan,
+// avec la dimension notée pour chaque vidéo (questions marquées « capacité » ou « bienveillance »). Le créneau attribué est le premier
+// qui n'est pris par aucune participation terminée (non refusée) ou en cours (activité depuis moins de 2 h).
+const RATED = { ability: 'ability', capacite: 'ability', capacity: 'ability', competence: 'ability', benevolence: 'benevolence', bienveillance: 'benevolence' };
+const ratedOf = x => RATED[normCol(x)] || '';
+const vidKey = u => String(u || '').trim().replace(/\/+$/, '').replace(/\/download$/, '').toLowerCase();
+const FREE_SLOT = `select p.slot from plan_rows p where p.experiment_id=$1 and not exists(select 1 from sessions s where s.experiment_id=$1 and s.plan_slot=p.slot
+  and not s.rejected and not s.abandoned and (s.completed or s.last_seen > now() - interval '2 hours')) group by p.slot order by min(p.slot_pos) limit 1`;
+const hasPlan = async eid => (await q('select 1 from plan_rows where experiment_id=$1 limit 1', [eid])).length > 0;
+// Vidéos d'un créneau, groupées par partie dans l'ordre du plan, avec les pièges de chaque partie insérés au hasard
+async function planVideos(e, slot, c) {
+  const { rows } = await c.query('select v.*,p.rated from plan_rows p join videos v on v.id=p.video_id where p.experiment_id=$1 and p.slot=$2 order by p.pos', [e.id, slot]);
+  const parts = [...new Set(rows.map(v => v.part))];
+  const traps = (await c.query('select * from videos where experiment_id=$1 and attention', [e.id])).rows;
+  return parts.flatMap(pt => {
+    const out = rows.filter(v => v.part === pt), NA = pt === 2 ? e.n_attention2 : e.n_attention;
+    shuffle(traps.filter(t => t.part === pt)).slice(0, NA).forEach(t => out.splice(1 + Math.floor(Math.random() * out.length), 0, { ...t, rated: out[0]?.rated || '' }));
+    return out;
+  });
+}
+
 // ---- API participants
 app.get('/api/public', async (_, res) => res.json(await q('select id,name,slug from experiments where active order by id')));
 app.get('/api/public/:id', async (req, res) => {
@@ -166,7 +192,9 @@ app.get('/api/public/:id', async (req, res) => {
   const strip = l => (l || []).map(c => ({ q: c.q, options: c.options }));
   // Ordre des parties contrebalancé : la partie la moins souvent vue en premier passe en premier
   e.first = 1;
-  if (e.random_parts && e.n_videos2 > 0) {
+  const [nx] = await q(`select v.part from plan_rows p join videos v on v.id=p.video_id where p.experiment_id=$1 and p.slot=(${FREE_SLOT}) order by p.pos limit 1`, [e.id]);
+  if (nx) e.first = nx.part === 2 ? 2 : 1;
+  else if (e.random_parts && e.n_videos2 > 0) {
     const [c] = await q("select count(*) filter(where part_order='12')::int a,count(*) filter(where part_order='21')::int b from sessions where experiment_id=$1 and not rejected and not abandoned", [e.id]);
     e.first = c.a < c.b ? 1 : c.b < c.a ? 2 : 1 + Math.floor(Math.random() * 2);
   }
@@ -181,6 +209,25 @@ app.post('/api/start', async (req, res) => {
   const first = e.n_videos2 > 0 && req.body.first === 2 ? 2 : 1;
   if (!compOk(compOf(e, first), comp)) return res.json({ ok: false });
   const id = crypto.randomUUID(); let take = null;
+  const pinfo = ['pid', 'study', 'session'].map(k => String(pl[k] || '').slice(0, 100) || null);
+  const qsAll = async () => { const qs = await q('select id,kind,text,left_label,right_label,scale,options,section,shuffle,part,optional,rated from questions where experiment_id=$1 and block_id is null order by pos', [e.id]);
+    return { blocks: await loadBlocks(e.id), questions: qs.filter(x => !x.kind.startsWith('demo')), demo: qs.filter(x => x.kind.startsWith('demo')) }; };
+  if (await hasPlan(e.id)) {
+    // Plan d'attribution : créneau libre réservé sous verrou (deux départs simultanés n'obtiennent pas le même)
+    const c = await pool.connect(); let vids;
+    try {
+      await c.query('begin'); await c.query('select pg_advisory_xact_lock(4242, $1)', [e.id]);
+      const slot = (await c.query(FREE_SLOT, [e.id])).rows[0]?.slot;
+      if (!slot) { await c.query('rollback'); return res.json({ ok: false, full: true }); }
+      vids = await planVideos(e, slot, c);
+      vids = [...vids.filter(v => v.part === first), ...vids.filter(v => v.part !== first)];
+      const order = vids.some(v => v.part === 2) && vids.some(v => v.part === 1) ? (first === 2 ? '21' : '12') : null;
+      await c.query('insert into sessions(id,experiment_id,audio_ok,comp_attempts,consent,prolific_pid,prolific_study,prolific_session,part_order,plan_slot) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)', [id, e.id, !!audio_ok, attempts || 1, !!consent, ...pinfo, order, slot]);
+      for (let i = 0; i < vids.length; i++) await c.query('insert into assignments(session_id,video_id,pos,rated) values($1,$2,$3,$4)', [id, vids[i].id, i, vids[i].rated || '']);
+      await c.query('commit');
+    } catch (err) { await c.query('rollback').catch(() => { }); console.error(err); return res.status(500).json({ error: 'serveur' }); } finally { c.release(); }
+    return res.json({ ok: true, session: id, ...await qsAll(), videos: vids.map(v => ({ id: v.id, yt: v.yt, instruction: v.instruction, part: v.part, rated: v.rated || '', qa: qaOf(e, v) })) });
+  }
   if (e.n_target > 0) {
     const [c] = await q('select count(*)::int n from sessions where experiment_id=$1 and not completed and not rejected and not abandoned and last_seen>now()-make_interval(hours=>2)', [e.id]);
     if (done + c.n >= e.n_target) take = (await q('update sessions set abandoned=true where id=(select id from sessions where experiment_id=$1 and not completed and not rejected and not abandoned and last_seen>now()-make_interval(hours=>2) order by last_seen limit 1 for update skip locked) returning id', [e.id]))[0]?.id;
@@ -188,17 +235,16 @@ app.post('/api/start', async (req, res) => {
   let vids = take ? await q('select v.* from videos v join assignments a on a.video_id=v.id where a.session_id=$1 order by a.pos', [take]) : await (async () => { const usedQ = new Set(); return [...await pick(e, 1, usedQ), ...await pick(e, 2, usedQ)]; })();
   vids = [...vids.filter(v => v.part === first), ...vids.filter(v => v.part !== first)];
   const order = vids.some(v => v.part === 2) && vids.some(v => v.part === 1) ? (first === 2 ? '21' : '12') : null;
-  await q('insert into sessions(id,experiment_id,audio_ok,comp_attempts,consent,prolific_pid,prolific_study,prolific_session,part_order) values($1,$2,$3,$4,$5,$6,$7,$8,$9)', [id, e.id, !!audio_ok, attempts || 1, !!consent, ...['pid', 'study', 'session'].map(k => String(pl[k] || '').slice(0, 100) || null), order]);
-  for (let i = 0; i < vids.length; i++) await q('insert into assignments values($1,$2,$3)', [id, vids[i].id, i]);
-  const qs = await q('select id,kind,text,left_label,right_label,scale,options,section,shuffle,part,optional from questions where experiment_id=$1 and block_id is null order by pos', [e.id]);
-  res.json({ ok: true, session: id, blocks: await loadBlocks(e.id), questions: qs.filter(x => !x.kind.startsWith('demo')), demo: qs.filter(x => x.kind.startsWith('demo')), videos: vids.map(v => ({ id: v.id, yt: v.yt, instruction: v.instruction, part: v.part, qa: qaOf(e, v) })) });
+  await q('insert into sessions(id,experiment_id,audio_ok,comp_attempts,consent,prolific_pid,prolific_study,prolific_session,part_order) values($1,$2,$3,$4,$5,$6,$7,$8,$9)', [id, e.id, !!audio_ok, attempts || 1, !!consent, ...pinfo, order]);
+  for (let i = 0; i < vids.length; i++) await q('insert into assignments(session_id,video_id,pos,rated) values($1,$2,$3,$4)', [id, vids[i].id, i, vids[i].rated || '']);
+  res.json({ ok: true, session: id, ...await qsAll(), videos: vids.map(v => ({ id: v.id, yt: v.yt, instruction: v.instruction, part: v.part, rated: v.rated || '', qa: qaOf(e, v) })) });
 });
 app.post('/api/answer', async (req, res) => {
   const { session, video_id, answers, ended } = req.body;
-  const [v] = await q('select v.* from videos v join assignments a on a.video_id=v.id where a.session_id=$1 and v.id=$2', [session, video_id]);
+  const [v] = await q('select v.*,a.rated from videos v join assignments a on a.video_id=v.id where a.session_id=$1 and v.id=$2', [session, video_id]);
   if (!v) return res.status(400).json({});
   let ap = null;
-  if (v.attention) { const fs = await q("select id from questions where experiment_id=$1 and kind='likert' and part=$2 and block_id is null", [v.experiment_id, v.part]); ap = fs.length > 0 && fs.every(f => Number(answers[f.id]) === v.expected); }
+  if (v.attention) { const fs = await q("select id from questions where experiment_id=$1 and kind='likert' and part=$2 and block_id is null and (coalesce(rated,'')='' or $3='' or rated=$3)", [v.experiment_id, v.part, v.rated || '']); ap = fs.length > 0 && fs.every(f => Number(answers[f.id]) === v.expected); }
   await q('insert into responses(session_id,video_id,answers,ended,attention_passed) values($1,$2,$3,$4,$5) on conflict(session_id,video_id) do update set answers=$3,ended=$4,attention_passed=$5', [session, video_id, answers, !!ended, ap]);
   await q('update sessions set last_seen=now() where id=$1', [session]);
   res.json({ ok: true });
@@ -226,9 +272,9 @@ app.post('/api/resume', async (req, res) => {
   const [s] = await q('select * from sessions where experiment_id=$1 and not completed and not rejected and ((prolific_pid is not null and prolific_pid=$2) or id=$3) order by created_at desc limit 1', [e.id, p, t]);
   if (!s) return res.json({});
   await q('update sessions set last_seen=now() where id=$1', [s.id]);
-  const videos = (await q('select v.id,v.yt,v.instruction,v.part,v.task,v.question_no from videos v join assignments a on a.video_id=v.id where a.session_id=$1 order by a.pos', [s.id])).map(v => ({ id: v.id, yt: v.yt, instruction: v.instruction, part: v.part, qa: qaOf(e, v) }));
+  const videos = (await q('select v.id,v.yt,v.instruction,v.part,v.task,v.question_no,a.rated from videos v join assignments a on a.video_id=v.id where a.session_id=$1 order by a.pos', [s.id])).map(v => ({ id: v.id, yt: v.yt, instruction: v.instruction, part: v.part, rated: v.rated || '', qa: qaOf(e, v) }));
   const answered = (await q('select video_id from responses where session_id=$1', [s.id])).map(r => r.video_id);
-  const qs = await q('select id,kind,text,left_label,right_label,scale,options,section,shuffle,part,optional from questions where experiment_id=$1 and block_id is null order by pos', [e.id]);
+  const qs = await q('select id,kind,text,left_label,right_label,scale,options,section,shuffle,part,optional,rated from questions where experiment_id=$1 and block_id is null order by pos', [e.id]);
   res.json({ resume: true, session: s.id, blocks: await loadBlocks(e.id), blocksDone: Object.keys(s.blocks || {}).map(Number), questions: qs.filter(x => !x.kind.startsWith('demo')), demo: qs.filter(x => x.kind.startsWith('demo')), demoDone: Object.keys(s.demo || {}).length > 0, comp2Done: !!s.comp2_ok, videos, answered });
 });
 app.post('/api/finish', async (req, res) => {
@@ -344,6 +390,18 @@ app.post(A + '/experiments/:id/verify', async (req, res) => {
   if (!e.prolific_code) add('warn', 'Pas de code de confirmation Prolific');
   if (!e.instructions) add('warn', 'Consignes vides');
   if (!e.active) add('warn', 'L\'expérience est inactive : les participants ne peuvent pas y accéder');
+  // Plan d'attribution
+  const pl = await q(`select p.slot, v.part, count(*)::int n, string_agg(distinct p.rated, ',') rated from plan_rows p join videos v on v.id=p.video_id where p.experiment_id=$1 group by p.slot, v.part`, [id]);
+  if (pl.length) {
+    const slots = [...new Set(pl.map(x => x.slot))];
+    add('ok', `Plan d'attribution : ${slots.length} créneau(x) ; les participants reçoivent les vidéos de leur créneau (l'attribution automatique n'est plus utilisée)`);
+    for (const pt of [1, 2]) { const NV = pt === 2 ? e.n_videos2 : e.n_videos, bad = pl.filter(x => x.part === pt && x.n !== NV);
+      if (bad.length) add('warn', `Plan : ${bad.length} créneau(x) n'ont pas ${NV} vidéo(s) en partie ${pt} (réglage « vidéos par participant ») — le plan s'applique tel quel`); }
+    if (e.n_target && e.n_target !== slots.length) add('warn', `« Participants prévus » vaut ${e.n_target} mais le plan a ${slots.length} créneaux : l'étude se fermera à ${Math.min(e.n_target, slots.length)}`);
+    const used = [...new Set(pl.flatMap(x => (x.rated || '').split(',').filter(Boolean)))];
+    const rq = await q("select distinct coalesce(rated,'') r, part from questions where experiment_id=$1 and block_id is null and kind not like 'demo%'", [id]);
+    for (const rd of used) if (!rq.some(x => x.r === rd)) add('error', `Le plan demande de noter « ${rd === 'ability' ? 'capacité' : 'bienveillance'} » mais aucune question n'est marquée pour cette dimension : toutes les questions seront posées`);
+  }
   res.json({ items: it });
 });
 app.get(A + '/experiments/:id/participants', async (req, res) => res.json(await q(`select s.id,s.rejected,s.abandoned,s.completed,s.created_at,s.last_seen,s.prolific_pid,s.audio_ok,s.comp_attempts,
@@ -391,7 +449,7 @@ app.post(A + '/experiments/:id/copy', async (req, res) => {
       select $2::text,$3::text,false,n_videos,n_attention,instructions,comprehension,consent,balance,'',n_target,n_videos2,n_attention2,intro2,comprehension2,random_parts,qa,end_message from experiments where id=$1 returning *`, [src.id, name, slug]);
     const bmap = {};
     for (const b of (await c.query('select * from blocks where experiment_id=$1 order by pos', [src.id])).rows) bmap[b.id] = (await c.query('insert into blocks(experiment_id,title,intro,slot,shuffle,shuffle_sections) values($1,$2,$3,$4,$5,$6) returning id', [e.id, b.title, b.intro, b.slot, b.shuffle, b.shuffle_sections])).rows[0].id;
-    for (const x of (await c.query('select * from questions where experiment_id=$1 order by pos', [src.id])).rows) await c.query('insert into questions(experiment_id,kind,text,left_label,right_label,scale,options,section,shuffle,part,block_id,optional) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)', [e.id, x.kind, x.text, x.left_label, x.right_label, x.scale, x.options, x.section, x.shuffle, x.part, x.block_id ? bmap[x.block_id] : null, x.optional]);
+    for (const x of (await c.query('select * from questions where experiment_id=$1 order by pos', [src.id])).rows) await c.query('insert into questions(experiment_id,kind,text,left_label,right_label,scale,options,section,shuffle,part,block_id,optional,rated) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)', [e.id, x.kind, x.text, x.left_label, x.right_label, x.scale, x.options, x.section, x.shuffle, x.part, x.block_id ? bmap[x.block_id] : null, x.optional, x.rated || '']);
     await c.query(`insert into videos(experiment_id,yt,ability,gender,task,transcript,dimension,attention,expected,instruction,name,part,transcript_no,model,question_no)
       select $2,yt,ability,gender,task,transcript,dimension,attention,expected,instruction,name,part,transcript_no,model,question_no from videos where experiment_id=$1 order by id`, [src.id, e.id]);
     await c.query('commit');
@@ -415,17 +473,22 @@ app.get(A + '/experiments/:id', async (req, res) => {
     questions: await q('select * from questions where experiment_id=$1 and block_id is null order by pos', [id]),
     blocks: await q('select * from blocks where experiment_id=$1 order by pos', [id]),
     items: await q('select * from questions where experiment_id=$1 and block_id is not null order by pos', [id]),
+    plan: (await q(`select count(distinct slot)::int slots, count(*)::int rows,
+      count(distinct slot) filter (where exists(select 1 from sessions s where s.experiment_id=$1 and s.plan_slot=p.slot and s.completed and not s.rejected and not s.abandoned))::int done,
+      count(distinct slot) filter (where exists(select 1 from sessions s where s.experiment_id=$1 and s.plan_slot=p.slot and not s.completed and not s.rejected and not s.abandoned and s.last_seen > now() - interval '2 hours'))::int active,
+      count(*) filter (where rated='ability')::int ability, count(*) filter (where rated='benevolence')::int benevolence
+      from plan_rows p where experiment_id=$1`, [id]))[0],
     videos: await q(`select v.*,(select count(*) from assignments a where a.video_id=v.id)::int assigned,(select count(*) from responses r where r.video_id=v.id and r.session_id not in (select id from sessions where rejected or abandoned))::int answered,(select count(*) from responses r where r.video_id=v.id and r.attention_passed and r.session_id not in (select id from sessions where rejected or abandoned))::int att_ok from videos v where experiment_id=$1 order by id`, [id]),
     sessions: (await q('select count(*)::int total,count(*) filter(where completed)::int done,count(*) filter(where exists(select 1 from responses r where r.session_id=sessions.id and r.attention_passed is false))::int attfail,count(*) filter(where rejected)::int rej,count(*) filter(where completed and not rejected and not abandoned)::int valid,count(*) filter(where not completed and not rejected and not abandoned and last_seen>now()-make_interval(hours=>2))::int active from sessions where experiment_id=$1', [id]))[0],
     bal: await q('select f,v,sum(n)::int n from (' + [['ability', 'v.ability'], ['dimension', 'v.dimension'], ['gender', 'v.gender'], ['task', 'v.task'], ['transcript', 'v.transcript'], ['model', 'v.model'], ['model × niveau', "coalesce(v.model,'') || ' × ' || coalesce(v.ability,'')"], ['genre agent × genre transcript', "coalesce(v.gender,'') || ' × ' || coalesce(v.transcript,'')"]].map(([f, x]) => `select '${f}' f,coalesce(${x},'') v,count(r.id) n from videos v left join responses r on r.video_id=v.id and r.session_id not in (select id from sessions where rejected or abandoned) where v.experiment_id=$1 and not v.attention group by ${x}`).join(' union all ') + ') t group by f,v order by f,v', [id])
   });
 });
 app.post(A + '/experiments/:id/questions', async (req, res) => {
-  const b = req.body; await q('insert into questions(experiment_id,kind,text,left_label,right_label,scale,options,section,shuffle,part,optional) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)', [req.params.id, b.kind, b.text, b.left_label || '', b.right_label || '', qScale(b), b.options || '', (b.section || '').trim(), !!b.shuffle, b.part === 2 ? 2 : 1, typeof b.optional === 'boolean' ? b.optional : null]); res.json({ ok: true });
+  const b = req.body; await q('insert into questions(experiment_id,kind,text,left_label,right_label,scale,options,section,shuffle,part,optional,rated) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)', [req.params.id, b.kind, b.text, b.left_label || '', b.right_label || '', qScale(b), b.options || '', (b.section || '').trim(), !!b.shuffle, b.part === 2 ? 2 : 1, typeof b.optional === 'boolean' ? b.optional : null, ratedOf(b.rated)]); res.json({ ok: true });
 });
 app.delete(A + '/questions/:id', async (req, res) => { await q('delete from questions where id=$1', [req.params.id]); res.json({ ok: true }); });
 app.put(A + '/questions/:id', async (req, res) => {
-  const b = req.body; await q('update questions set kind=$1,text=$2,left_label=$3,right_label=$4,scale=$5,options=$6,section=$7,shuffle=$8,part=$9,optional=$11 where id=$10', [b.kind, b.text, b.left_label || '', b.right_label || '', qScale(b), b.options || '', (b.section || '').trim(), !!b.shuffle, b.part === 2 ? 2 : 1, req.params.id, typeof b.optional === 'boolean' ? b.optional : null]); res.json({ ok: true });
+  const b = req.body; await q('update questions set kind=$1,text=$2,left_label=$3,right_label=$4,scale=$5,options=$6,section=$7,shuffle=$8,part=$9,optional=$11,rated=$12 where id=$10', [b.kind, b.text, b.left_label || '', b.right_label || '', qScale(b), b.options || '', (b.section || '').trim(), !!b.shuffle, b.part === 2 ? 2 : 1, req.params.id, typeof b.optional === 'boolean' ? b.optional : null, ratedOf(b.rated)]); res.json({ ok: true });
 });
 app.post(A + '/questions/:id/move', async (req, res) => {
   const [m] = await q('select id,experiment_id,pos,kind,part,block_id from questions where id=$1', [req.params.id]); if (!m) return res.json({});
@@ -435,6 +498,34 @@ app.post(A + '/questions/:id/move', async (req, res) => {
   res.json({ ok: true });
 });
 app.post(A + '/experiments/:id/section-shuffle', async (req, res) => { await q("update questions set shuffle=$1 where experiment_id=$2 and coalesce(section,'')=$3 and part=$4 and block_id is null and kind not like 'demo%'", [!!req.body.shuffle, req.params.id, req.body.section || '', req.body.part === 2 ? 2 : 1]); res.json({ ok: true }); });
+// Import du plan : colonnes participant, video (lien) ou video_name, rated_dimension (les autres sont ignorées). Refusé si une vidéo est introuvable.
+app.put(A + '/experiments/:id/plan', async (req, res) => {
+  const eid = req.params.id, rows = parseCSV(req.body.text), h = (rows.shift() || []).map(normCol);
+  const col = names => h.findIndex(x => names.includes(x));
+  const cP = col(['participant', 'slot', 'creneau']), cV = col(['video', 'url', 'lien', 'yt']), cN = col(['video_name', 'name', 'nom']), cR = col(['rated_dimension', 'rated', 'dimension_notee']);
+  if (cP < 0 || (cV < 0 && cN < 0)) return res.json({ error: 'Colonnes « participant » et « video » (ou « video_name ») obligatoires.' });
+  const vids = await q('select id,yt,name from videos where experiment_id=$1 and not attention', [eid]);
+  const byUrl = new Map(vids.map(v => [vidKey(v.yt), v.id])), byName = new Map();
+  vids.forEach(v => byName.set(v.name, byName.has(v.name) ? null : v.id));   // un nom porté par plusieurs vidéos n'identifie rien
+  const out = [], bad = [], slots = [];
+  rows.forEach((r, i) => {
+    const slot = (r[cP] || '').trim(); if (!slot) return;
+    const vid = (cV >= 0 && byUrl.get(vidKey(r[cV]))) || (cN >= 0 && byName.get((r[cN] || '').trim())) || null;
+    if (!vid) { bad.push(`ligne ${i + 2} : ${slot} ${cV >= 0 ? r[cV] : ''} ${cN >= 0 ? r[cN] : ''}`.trim()); return; }
+    if (!slots.includes(slot)) slots.push(slot);
+    out.push({ slot, slot_pos: slots.indexOf(slot), video_id: vid, rated: cR >= 0 ? ratedOf(r[cR]) : '' });
+  });
+  if (bad.length) return res.json({ error: `${bad.length} ligne(s) dont la vidéo est introuvable dans cette expérience (importez d'abord les vidéos) :`, bad: bad.slice(0, 20) });
+  if (!out.length) return res.json({ error: 'Aucune ligne utilisable.' });
+  const c = await pool.connect();
+  try {
+    await c.query('begin'); await c.query('delete from plan_rows where experiment_id=$1', [eid]);
+    for (let i = 0; i < out.length; i++) await c.query('insert into plan_rows(experiment_id,slot,slot_pos,pos,video_id,rated) values($1,$2,$3,$4,$5,$6)', [eid, out[i].slot, out[i].slot_pos, i, out[i].video_id, out[i].rated]);
+    await c.query('commit');
+  } catch (err) { await c.query('rollback').catch(() => { }); console.error(err); return res.status(500).json({ error: 'serveur' }); } finally { c.release(); }
+  res.json({ slots: slots.length, rows: out.length });
+});
+app.delete(A + '/experiments/:id/plan', async (req, res) => res.json({ n: (await q('delete from plan_rows where experiment_id=$1 returning id', [req.params.id])).length }));
 app.put(A + '/experiments/:id/qa', async (req, res) => { const { qa, bad } = parseQA(req.body.text); await q('update experiments set qa=$1 where id=$2', [qa, req.params.id]); res.json({ n: Object.keys(qa).length, bad }); });
 app.delete(A + '/experiments/:id/videos', async (req, res) => res.json({ n: (await q('delete from videos where experiment_id=$1 returning id', [req.params.id])).length }));
 app.delete(A + '/videos/:id', async (req, res) => { await q('delete from videos where id=$1', [req.params.id]); res.json({ ok: true }); });
@@ -481,8 +572,8 @@ app.put(A + '/videos/:id', async (req, res) => {
 });
 app.get(A + '/experiments/:id/export.csv', async (req, res) => {
   const id = req.params.id, qs = await q(`select q.id,(case when b.title is null then q.text else b.title || ' | ' || q.text end) as text from questions q left join blocks b on b.id=q.block_id where q.experiment_id=$1 order by q.pos`, [id]);
-  const rows = await q('select r.*,sn.num::int participant,v.name as video_name,v.yt,v.part,v.ability,v.gender,v.task,v.transcript,v.transcript_no,v.model,v.question_no,v.dimension,v.attention,s.audio_ok,s.comp_attempts,s.part_order,s.comp2_attempts,s.completed,s.rejected,s.abandoned,s.consent,s.prolific_pid,s.prolific_study,s.prolific_session,s.demo,s.blocks,a.pos from responses r join videos v on v.id=r.video_id join sessions s on s.id=r.session_id join (select id, row_number() over (order by created_at) num from sessions where experiment_id=$1) sn on sn.id=s.id join assignments a on a.session_id=r.session_id and a.video_id=r.video_id where v.experiment_id=$1 order by participant,a.pos', [id]);
-  const cols = ['participant', 'prolific_pid', 'session_id', 'pos', 'part', 'video_name', 'yt', 'ability', 'gender', 'task', 'transcript', 'transcript_no', 'model', 'question_no', 'qa_question', 'qa_answer_a', 'qa_answer_b', 'dimension', 'attention', 'attention_passed', 'ended', 'question_order', 'audio_ok', 'comp_attempts', 'part_order', 'comp2_attempts', 'completed', 'rejected', 'abandoned', 'consent', 'prolific_study', 'prolific_session'];
+  const rows = await q('select r.*,sn.num::int participant,v.name as video_name,v.yt,v.part,v.ability,v.gender,v.task,v.transcript,v.transcript_no,v.model,v.question_no,v.dimension,v.attention,s.audio_ok,s.comp_attempts,s.part_order,s.comp2_attempts,s.completed,s.rejected,s.abandoned,s.consent,s.prolific_pid,s.prolific_study,s.prolific_session,s.demo,s.blocks,s.plan_slot,a.rated as rated_dimension,a.pos from responses r join videos v on v.id=r.video_id join sessions s on s.id=r.session_id join (select id, row_number() over (order by created_at) num from sessions where experiment_id=$1) sn on sn.id=s.id join assignments a on a.session_id=r.session_id and a.video_id=r.video_id where v.experiment_id=$1 order by participant,a.pos', [id]);
+  const cols = ['participant', 'prolific_pid', 'session_id', 'plan_slot', 'pos', 'part', 'rated_dimension', 'video_name', 'yt', 'ability', 'gender', 'task', 'transcript', 'transcript_no', 'model', 'question_no', 'qa_question', 'qa_answer_a', 'qa_answer_b', 'dimension', 'attention', 'attention_passed', 'ended', 'question_order', 'audio_ok', 'comp_attempts', 'part_order', 'comp2_attempts', 'completed', 'rejected', 'abandoned', 'consent', 'prolific_study', 'prolific_session'];
   const [ex] = await q('select qa from experiments where id=$1', [id]);
   rows.forEach(r => { const x = qaOf(ex || {}, r); r.qa_question = x?.question; r.qa_answer_a = x?.a; r.qa_answer_b = x?.b; r.question_order = (r.answers._order || []).join('|'); r.ba = Object.assign({}, ...Object.values(r.blocks || {}).map(b => b.answers || {})); });
   const esc = x => '"' + String(x ?? '').replace(/"/g, '""') + '"';

@@ -198,6 +198,8 @@ const optL=q=>isOpt(q)?' <small class="opt-l">(optional)</small>':'';
 const qh=q=>q.kind==='text'?`<div class="q"><b>${esc(q.text)}</b>${optL(q)}<textarea name="q${q.id}" rows="3" maxlength="2000"></textarea></div>`:`<div class="q"><b>${esc(q.text)}</b>${optL(q)}`+(q.kind==='likert'?`<div class="lk${(q.options||'').includes(';')?' txt':''}">${Array.from({length:q.scale},(_,i)=>`<label><input type="radio" name="q${q.id}" value="${i+1}"><span>${(q.options||'').split(';')[i]?.trim()||i+1}</span></label>`).join('')}</div>`:`<input type="range" min="0" max="100" value="50" name="q${q.id}" data-s="0" oninput="this.dataset.s=1">`)+`<div class="ends"><span>${esc(q.left_label)}</span><span>${esc(q.right_label)}</span></div></div>`;
 // Sections séparées par une ligne ; les questions cochées « aléatoire » sont mélangées entre elles à l'intérieur de leur section, à chaque vidéo
 // shufSec : l'ordre des sections elles-mêmes est tiré au hasard (questionnaires sans vidéo)
+// Questions d'une vidéo : celles de sa partie, sauf celles marquées pour l'autre dimension que celle notée (plan d'attribution)
+const qsFor=v=>S.questions.filter(q=>(q.part||1)===(v.part||1)&&(!q.rated||!v.rated||q.rated===v.rated));
 function arrange(part,list,all,shufSec){
   const g=[];(list||S.questions.filter(q=>(q.part||1)===part)).forEach(q=>{const n=q.section||'';let x=g.find(y=>y.n===n);if(!x)g.push(x={n,l:[]});x.l.push(q);});
   g.forEach(x=>{const idx=x.l.map((q,i)=>(all||q.shuffle)?i:-1).filter(i=>i>=0),f=idx.map(i=>x.l[i]);for(let i=f.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[f[i],f[j]]=[f[j],f[i]];}idx.forEach((p,k)=>x.l[p]=f[k]);});
@@ -211,13 +213,13 @@ async function show(){
   if(ix>=S.videos.length){const f=await api('/api/finish',{session:S.session});
     if(!f.ok)return app.innerHTML='<h2>Something went wrong</h2><p>Your answers could not be validated. Please reload the page or contact the research team.</p>';
     try{localStorage.removeItem('s'+E.id);}catch(e){}return finishScreen(f.code);}
-  const v=S.videos[ix],blk=arrange(S.videos[ix].part||1);ended=false;prog(step());
+  const v=S.videos[ix],blk=arrange(S.videos[ix].part||1,qsFor(S.videos[ix]));ended=false;prog(step());
   if(ix>=k1()&&!S.comp2Done)return partIntro(v.part||1);
   app.innerHTML=`<h2>Video ${ix+1} / ${S.videos.length}</h2>`+(v.qa?`<div class="qa"><p><b>Question:</b> ${esc(v.qa.question)}</p><p><b>Answer A:</b> ${esc(v.qa.a)}</p><p><b>Answer B:</b> ${esc(v.qa.b)}</p></div>`:'')+`<div id="yt"></div><p><button id="pp">⏯ Play / Pause</button></p>`+(v.instruction?`<p class="note">${esc(v.instruction)}</p>`:'')+`<p id="w"><i>Please watch the whole video to unlock the questions.</i></p><div id="qs" class="hide">${v.instruction?`<div class="note stick">${esc(v.instruction)}</div>`:''}${blk.html}<button id="nx">Next</button></div>`;
   if(!isYT(v.yt))native(v);else player=new YT.Player('yt',{videoId:v.yt,playerVars:{rel:0,playsinline:1,controls:0,disablekb:1},events:{onError:()=>{const w=$('#w');if(w)w.textContent='This video cannot be played. Please reload the page or contact the research team.';},onStateChange:e=>{if(e.data===0){ended=true;$('#qs').classList.remove('hide');$('#w').remove();}}}});
   if(isYT(v.yt)){guard();$('#pp').onclick=()=>{try{player.getPlayerState()===1?player.pauseVideo():player.playVideo();}catch(e){}};}
   $('#nx').onclick=async()=>{
-    const a=collect(S.questions.filter(q=>(q.part||1)===(v.part||1)));if(!a)return;
+    const a=collect(qsFor(v));if(!a)return;
     a._seeks=seeks;a._order=blk.order;await api('/api/answer',{session:S.session,video_id:v.id,answers:a,ended});ix++;show();
   };
 }
